@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>QuantConnect.Brokerages.OKX</AssemblyName>
+    <RootNamespace>QuantConnect.Brokerages.OKX</RootNamespace>
+    <OutputType>Library</OutputType>
+    <OutputPath>bin\$(Configuration)\</OutputPath>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../Lean/Brokerages/QuantConnect.Brokerages.csproj" />
+    <InternalsVisibleTo Include="QuantConnect.Brokerages.OKX.Tests" />
+  </ItemGroup>
+</Project>
