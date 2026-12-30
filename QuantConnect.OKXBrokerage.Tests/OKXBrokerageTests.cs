@@ -59,11 +59,55 @@ public sealed partial class OKXBrokerageTests
     }
 
     [Test]
+    public void IdempotentReadsRetryAfterTransientNetworkFailure()
+    {
+        using var client = new ExchangeClient(Demo, new Handler(null, Balance));
+        Assert.That(client.Balances().Single().Amount, Is.EqualTo(125m));
+    }
+
+    [Test]
     public void UnsupportedOrderTypesAreNotReinterpreted()
     {
         Assert.That(OKXBrokerageModel.Validate(new StopMarketOrder(Spot, 1, 10, DateTime.UtcNow)), Is.Not.Null);
         Assert.That(OKXBrokerageModel.Validate(new MarketOrder(Future, 1, DateTime.UtcNow)), Is.Null);
         Assert.That(OKXBrokerageModel.Validate(new MarketOrder(Spot, -1, DateTime.UtcNow)), Is.Null);
+    }
+
+    [Test]
+    public void LimitOrderAmendUsesOKXFields()
+    {
+        var handler = new Handler(Accepted, Amended);
+        using var client = new ExchangeClient(Demo, handler);
+        var order = new LimitOrder(Future, .02m, 61000, DateTime.UtcNow);
+        var id = client.Amend(new Instrument(Future, "BTC-USDT-SWAP", .01m, .1m, .0001m, .0001m), order, "77");
+        Assert.That(id, Is.EqualTo("77"));
+        var request = handler.Requests.Single(r => r.Method == "POST");
+        Assert.That(request.Path, Is.EqualTo("/api/v5/trade/amend-order"));
+        var body = JObject.Parse(request.Body);
+        Assert.That(body.Required("ordId"), Is.EqualTo("77"));
+        Assert.That(body.Required("newSz"), Is.EqualTo("2"));
+        Assert.That(body.Required("newPx"), Is.EqualTo("61000"));
+        Assert.That(body.Required("instId"), Is.EqualTo("BTC-USDT-SWAP"));
+    }
+
+    [Test]
+    public void BrokerageModelAllowsOnlyLimitAmendments()
+    {
+        var model = new OKXBrokerageModel();
+        var request = new UpdateOrderRequest(DateTime.UtcNow, 1, new UpdateOrderFields { LimitPrice = 61000 });
+        Assert.That(model.CanUpdateOrder(null, new LimitOrder(Future, 1, 60000, DateTime.UtcNow), request, out _), Is.True);
+        Assert.That(model.CanUpdateOrder(null, new MarketOrder(Future, 1, DateTime.UtcNow), request, out _), Is.False);
+    }
+
+    [Test]
+    public void LostAmendAcknowledgmentIsResolvedFromOrderDetail()
+    {
+        var handler = new Handler(null, """[{"ordId":"77","state":"live","sz":"2","px":"61000","accFillSz":"0","avgPx":"0","fee":"0","feeCcy":"USDT","uTime":"1700000000000"}]""");
+        using var client = new ExchangeClient(Demo, handler);
+        var order = new LimitOrder(Future, .02m, 61000, DateTime.UtcNow);
+        Assert.That(client.Amend(new Instrument(Future, "BTC-USDT-SWAP", .01m, .1m, .0001m, .0001m), order, "77"), Is.EqualTo("77"));
+        Assert.That(handler.Requests.Count, Is.EqualTo(2));
+        Assert.That(handler.Requests[1].Path, Does.Contain("ordId=77"));
     }
 
     [Test]
@@ -161,6 +205,28 @@ public sealed partial class OKXBrokerageTests
         Assert.That(order.Symbol, Is.EqualTo(Future));
     }
 
+    [TestCase(0)]
+    [TestCase(1)]
+    [TestCase(2)]
+    public void AmendingImportedPartialOrderPreservesOriginalFills(int filled)
+    {
+        var pending = JArray.Parse(Pending);
+        pending[0]["accFillSz"] = filled;
+        if (filled == 0) pending[0]["state"] = "live";
+        var amended = (JArray)pending.DeepClone();
+        amended[0]["px"] = "61000";
+        var handler = new Handler(Account, SpotList, SwapList, pending.ToString(), Accepted, amended.ToString());
+        using var brokerage = new OKXBrokerage(new ExchangeClient(Demo, handler));
+        brokerage.Connect();
+        var order = (LimitOrder)brokerage.GetOpenOrders().Single();
+        Assert.That(order.Quantity, Is.EqualTo(-(3 - filled) * .01m));
+        order.ApplyUpdateOrderRequest(new UpdateOrderRequest(DateTime.UtcNow, order.Id,
+            new UpdateOrderFields { LimitPrice = 61000m }));
+        Assert.That(brokerage.UpdateOrder(order), Is.True);
+        var amend = JObject.Parse(handler.Requests.Single(r => r.Method == "POST").Body);
+        Assert.That(amend.Number("newSz"), Is.EqualTo(3m), "A price-only amendment must preserve total contract count");
+    }
+
     [Test]
     public void LostAcknowledgmentLooksUpClientIdWithoutReposting()
     {
@@ -187,7 +253,7 @@ public sealed partial class OKXBrokerageTests
     }
 
     private sealed record Sent(string Method, string Path, string Body, Dictionary<string, string> Headers);
-    private sealed class Handler(params string[] replies) : HttpMessageHandler
+    private sealed class Handler(params object[] replies) : HttpMessageHandler
     {
         public List<Sent> Requests { get; } = new();
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
@@ -197,6 +263,8 @@ public sealed partial class OKXBrokerageTests
                 request.Headers.ToDictionary(h => h.Key, h => h.Value.Single(), StringComparer.OrdinalIgnoreCase)));
             var reply = replies[Requests.Count - 1];
             if (reply == null) throw new HttpRequestException("Lost response");
+            if (reply is Exception failure) throw failure;
+            if (reply is HttpResponseMessage response) return response;
             return new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new StringContent($"{{\"code\":\"{Code}\",\"data\":{reply}}}")

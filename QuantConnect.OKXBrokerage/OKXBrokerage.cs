@@ -16,10 +16,12 @@ public sealed partial class OKXBrokerage : Brokerage, IDataQueueHandler, IDataQu
     private readonly object _lifecycle = new();
     private IDataAggregator _aggregator;
     private CancellationTokenSource _stop;
-    private Task _workers;
+    private Task _workers = Task.CompletedTask;
+    private readonly AsyncLocal<bool> _insideWorker = new();
     private readonly Lazy<Dictionary<Symbol, Instrument>> _instruments;
     private readonly Lazy<Dictionary<(string Id, bool Spot), Instrument>> _byId;
     public override bool IsConnected => _stop is { IsCancellationRequested: false } && _workers is { IsCompleted: false };
+    public override bool ConcurrencyEnabled => true;
 
     // Public data consumers must not accidentally acquire trading permissions from local config.
     public OKXBrokerage() : this(new ExchangeClient(new Settings("", "", "", false))) { }
@@ -31,11 +33,17 @@ public sealed partial class OKXBrokerage : Brokerage, IDataQueueHandler, IDataQu
         _client = client;
         _orders = orders;
         _aggregator = aggregator;
-        _instruments = new(() => _client.Instruments(_mapper).ToDictionary(i => i.Symbol));
-        _byId = new(() => _instruments.Value.Values.ToDictionary(i => (i.Id, i.Spot)));
+        // A transient catalog failure must not poison the next connection attempt.
+        _instruments = new(() =>
+        {
+            var instruments = _client.Instruments(_mapper).ToDictionary(i => i.Symbol);
+            if (instruments.Count == 0) throw new InvalidDataException("No supported OKX instruments.");
+            return instruments;
+        }, LazyThreadSafetyMode.PublicationOnly);
+        _byId = new(() => _instruments.Value.Values.ToDictionary(i => (i.Id, i.Spot)), LazyThreadSafetyMode.PublicationOnly);
     }
 
-    private Instrument Find(string id, bool spot) => _byId.Value.TryGetValue((id, spot), out var instrument)
+    internal Instrument Find(string id, bool spot) => _byId.Value.TryGetValue((id, spot), out var instrument)
         ? instrument : throw new NotSupportedException($"Unsupported OKX instrument: {id}");
 
     public override void Connect()
@@ -46,15 +54,22 @@ public sealed partial class OKXBrokerage : Brokerage, IDataQueueHandler, IDataQu
             if (_client.Authenticated) _client.CheckAccount();
             var symbols = SymbolPropertiesDatabase.FromDataFolder();
             var hours = MarketHoursDatabase.FromDataFolder();
-            if (_instruments.Value.Count == 0) throw new InvalidDataException("No supported OKX instruments.");
+            var instruments = _instruments.Value;
             foreach (var type in new[] { SecurityType.Crypto, SecurityType.CryptoFuture })
                 hours.SetEntryAlwaysOpen("okx", null, type, DateTimeZone.Utc);
-            foreach (var instrument in _instruments.Value.Values)
+            foreach (var instrument in instruments.Values)
                 symbols.SetEntry("okx", instrument.Symbol.Value, instrument.Symbol.SecurityType, instrument.Properties);
             _stop = new CancellationTokenSource();
             var token = _stop.Token;
-            _workers = Task.WhenAll(Task.Run(() => StreamAsync(token)),
-                _client.Authenticated ? Task.Run(() => MonitorOrdersAsync(token)) : Task.CompletedTask);
+            var previous = _workers;
+            _workers = Task.Run(async () =>
+            {
+                _insideWorker.Value = true;
+                await previous;
+                await Task.WhenAll(StreamAsync(token),
+                    _client.PrivateSocketUrl != null ? StreamAsync(token, orders: true) : Task.CompletedTask,
+                    _client.Authenticated ? MonitorOrdersAsync(token) : Task.CompletedTask);
+            });
         }
     }
 
@@ -66,14 +81,28 @@ public sealed partial class OKXBrokerage : Brokerage, IDataQueueHandler, IDataQu
 
     public override void Disconnect()
     {
+        Task shutdown;
         lock (_lifecycle)
         {
-            if (_stop == null) return;
-            _stop.Cancel();
-            try { _workers.GetAwaiter().GetResult(); }
-            catch (OperationCanceledException) { }
-            finally { _stop.Dispose(); _stop = null; }
+            if (_stop != null)
+            {
+                var stop = _stop;
+                _stop = null;
+                stop.Cancel();
+                _workers = FinishShutdownAsync(_workers, stop);
+            }
+            shutdown = _workers;
         }
+        // A fill, quote or brokerage callback can request shutdown from the worker that is being stopped.
+        if (!_insideWorker.Value && !Monitor.IsEntered(_orderActionLock) && !Monitor.IsEntered(_feedLock))
+            shutdown.GetAwaiter().GetResult();
+    }
+
+    private static async Task FinishShutdownAsync(Task workers, CancellationTokenSource stop)
+    {
+        try { await workers.ConfigureAwait(false); }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        finally { stop.Dispose(); }
     }
 
     public override void Dispose()

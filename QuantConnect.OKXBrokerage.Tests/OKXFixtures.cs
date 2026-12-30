@@ -10,7 +10,7 @@ public sealed partial class OKXBrokerageTests
     private const string ClientIdKey = "clOrdId";
     private const string HedgeMode = """[{"posMode":"long_short_mode"}]""";
     private const string Account = """[{"posMode":"net_mode"}]""";
-    private const string SpotList = """[{"state":"live","baseCcy":"BTC","quoteCcy":"USDT","instId":"BTC-USDT","tickSz":"0.1","lotSz":"0.00001","minSz":"0.0001"}]""";
+    private const string SpotList = """[{"state":"live","baseCcy":"BTC","quoteCcy":"USDT","instId":"BTC-USDT","tickSz":"0.1","lotSz":"0.00000001","minSz":"0.00002"}]""";
     private const string SwapList = """[{"state":"live","ctValCcy":"BTC","settleCcy":"USDT","instId":"BTC-USDT-SWAP","ctType":"linear","tickSz":"0.1","lotSz":"0.01","minSz":"0.01","ctVal":"0.01","ctMult":"1"}]""";
     private const string Accepted = """[{"ordId":"77","sCode":"0"}]""";
     private const string CancelAck = Accepted;

@@ -4,7 +4,7 @@
 
 Independent .NET 10 plugin for running [LEAN](https://github.com/Praying/Lean) locally with [OKX API v5](https://www.okx.com/docs-v5/en/). Based on the [brokerage template](https://github.com/Praying/Lean.Brokerages.Template). No changes to LEAN's source trees or data files are required. This is not a hosted QuantConnect integration.
 
-**Validation status:** public market data can be exercised without credentials. Private API coverage uses simulated HTTP responses, not a funded exchange account. Validate with dedicated demo credentials before considering live use. Do not grant withdrawal permissions.
+**Validation status:** the OKX demo suite uses the live API v5 demo endpoints and LEAN's transaction handler. It covers private authentication, balances, spot and perpetual orders, priced and sized amendments, fills, fees, and recovery after a missed private update. Funded production trading requires a separate acceptance run.
 
 ## Coverage
 
@@ -12,10 +12,10 @@ Independent .NET 10 plugin for running [LEAN](https://github.com/Praying/Lean) l
 | --- | --- |
 | Products | USDT spot (`Crypto`) and USDT linear perpetuals (`CryptoFuture`). Active alphanumeric tickers only. |
 | Account | Net mode. Cash spot and cross-margin swaps. Uses the global `openapi.okx.com` endpoint; regional API hosts are not selected automatically. |
-| Orders | GTC limit and market buys/sells on both products. Spot market orders specify `tgtCcy=base_ccy` and `banAmend=true`. |
+| Orders | GTC limit and market buys/sells on both products, including GTC limit price and quantity amendments. Use `new OKXOrderProperties { ReduceOnly = true }` for perpetual closes. Spot market orders use `tgtCcy=base_ccy` and `banAmend=true`. A spot market buy can complete below its requested size. |
 | Live prices | Public WebSocket trades and best bid/ask with sizes. LEAN's aggregator builds higher resolutions. Heartbeat and automatic resubscription. |
 | History | Completed trade bars at Minute, Hour and Daily (UTC); inclusive start, exclusive end. No historical quotes, ticks or order books. |
-| State | Wallet balances, perpetual positions, startup import of working limit orders, cancellation, partial fills and fees. |
+| State | Wallet balances, perpetual positions, startup import of working limit orders, and private order updates with REST reconciliation. |
 
 LEAN quantities and volumes are in **base units**, e.g. `0.01` BTC. The adapter converts swap contracts with `ctVal × ctMult` before reporting fills, quotes, positions and volume. The plugin reads instrument constraints at connection time, checks lot and tick multiples, and registers market `okx` (fallback ID `851`), 24/7 UTC sessions and symbol properties in memory. Restart after listing or precision changes. Account currency is USDT. Spot assets are represented in the cash book, not imported as perpetual holdings. LEAN sizes with 1× buying power and a 0.1% fee estimate; this does not change the exchange's leverage or fee schedule.
 
@@ -32,6 +32,15 @@ dotnet build -c Release
 dotnet test -c Release --no-build
 # Optional: real public API, both products, pagination and trade/quote ticks. No order submission.
 dotnet test -c Release --no-build --filter FullyQualifiedName~PublicMarketData
+```
+
+### Verify private API and demo trading
+
+Set `OKX_DEMO_ENV_FILE` to the path of an ignored local file with `OKX_API_KEY`, `OKX_API_SECRET`, and `OKX_PASSPHRASE` entries in `KEY=value` format. Use demo credentials with read and trade permissions. The read-only case checks the account and private orders subscription. The full suite submits small simulated BTC-USDT spot and perpetual orders on a dedicated demo account with no working orders or perpetual positions. It cancels its test orders, closes its own perpetual positions, and reconciles the spot balance within one lot.
+
+```bash
+OKX_DEMO_ENV_FILE="$PWD/.env" dotnet test -c Release --no-build --filter FullyQualifiedName~DemoPrivateAccount
+OKX_DEMO_ENV_FILE="$PWD/.env" dotnet test -c Release --no-build --filter FullyQualifiedName~OKXDemoTradingTests
 ```
 
 ### Download bars without an API key
@@ -83,9 +92,9 @@ var perpetual = AddCryptoFuture("BTCUSDT", Resolution.Minute, "okx").Symbol;
 
 ## Operational limits
 
-- Use a dedicated account with only supported products and orders. No hedge mode, options, dated contracts, spot borrowing, stops, in-place amendments, contingent orders or automated leverage changes. Cancel and wait for a terminal event before replacing an order. No exchange-specific `BrokerageName` enum, built-in CLI onboarding or offline backtest data installation is included.
-- Private updates poll each tracked order over signed REST, not a private WebSocket. The loop waits 750 ms between passes and REST starts are spaced by at least 125 ms per instance. Updates may be delayed under load. This is not a high-frequency adapter. Orders created externally after startup are not automatically imported.
-- Fills between polls are aggregated at their incremental weighted average. Startup orders import only the remaining quantity. Use a single fee currency per order. If an order acknowledgment is lost, the plugin queries its client ID rather than reposting. On an unknown outcome, stop and reconcile directly with the venue before continuing.
+- Use a dedicated account with only supported products and orders. No hedge mode, options, dated contracts, spot borrowing, stops, contingent orders or automated leverage changes. Only GTC limit price and quantity amendments are supported. Cancel and wait for a terminal event before replacing other orders. No exchange-specific `BrokerageName` enum, built-in CLI onboarding or offline backtest data installation is included.
+- The private orders WebSocket delivers order updates. Signed REST reconciles tracked orders about every five seconds while the stream is ready and every 750 ms between passes while it is unavailable. Requests are spaced by at least 125 ms per instance. Orders created externally after startup are not automatically imported.
+- Fills recovered from cumulative snapshots are reported at their incremental weighted-average price. Use a single fee currency per order. LEAN imports only the remaining quantity and adds back prior fills when sending an amended total to OKX. If placement loses its acknowledgment, the plugin queries the original client ID. When the result remains unknown, it blocks new placements for that instance. Reconcile the client ID with OKX before restarting.
 - Realized funding is reflected through wallet synchronization, not modeled as a dedicated historical series. Streaming reconnects do not backfill missed ticks. Use the venue's documented network region and keep the system clock synchronized.
 
 Apache-2.0. See [LICENSE](LICENSE).

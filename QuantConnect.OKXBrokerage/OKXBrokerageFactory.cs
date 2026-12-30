@@ -11,6 +11,13 @@ using QuantConnect.Util;
 
 namespace QuantConnect.Brokerages.OKX;
 
+/// <summary>OKX flags for net-mode perpetual orders.</summary>
+public sealed class OKXOrderProperties : OrderProperties
+{
+    /// <summary>Prevent a closing order from increasing or reversing the position.</summary>
+    public bool ReduceOnly { get; set; }
+}
+
 public sealed class OKXBrokerageFactory : BrokerageFactory
 {
     public OKXBrokerageFactory() : base(typeof(OKXBrokerage)) { }
@@ -59,8 +66,11 @@ public sealed class OKXBrokerageModel : DefaultBrokerageModel
     internal static string Validate(Order order)
     {
         if (!OKXSymbolMapper.Supports(order.Symbol) || order is not (LimitOrder or MarketOrder) || order.Quantity == 0 ||
-            order.TimeInForce is not GoodTilCanceledTimeInForce || order.Contingency != null)
+            order.TimeInForce is not GoodTilCanceledTimeInForce || order.Contingency != null || order.GroupOrderManager != null)
             return "OKX supports standalone market and GTC limit orders on USDT spot and perpetuals only.";
+        if (order.SecurityType == SecurityType.Crypto && order.Properties is OKXOrderProperties { ReduceOnly: true })
+            return "OKX reduce-only orders require a perpetual contract.";
+        if (order is LimitOrder { LimitPrice: <= 0 }) return "OKX requires a positive limit price.";
         return null;
     }
 
@@ -73,7 +83,12 @@ public sealed class OKXBrokerageModel : DefaultBrokerageModel
 
     public override bool CanUpdateOrder(Security security, Order order, UpdateOrderRequest request, out BrokerageMessageEvent message)
     {
-        message = new BrokerageMessageEvent(BrokerageMessageType.Warning, -1, "Cancel and replace OKX orders instead.");
-        return false;
+        var supported = order is LimitOrder && Validate(order) == null && !order.Status.IsClosed() &&
+            (request.Quantity.HasValue || request.LimitPrice.HasValue) && request.LimitPrice is not <= 0 &&
+            request.StopPrice == null && request.TriggerPrice == null && request.TrailingAmount == null &&
+            (!request.Quantity.HasValue || Math.Sign(request.Quantity.Value) == Math.Sign(order.Quantity));
+        message = supported ? null : new BrokerageMessageEvent(BrokerageMessageType.Warning, -1,
+            "OKX supports updating only GTC limit price and quantity. Cancel and replace other orders.");
+        return supported;
     }
 }
